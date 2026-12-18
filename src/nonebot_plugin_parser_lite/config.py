@@ -5,10 +5,8 @@ from typing import Any, Literal
 from anyio import Path
 from pydantic import BaseModel, field_validator, model_validator
 
-from .constants import PlatformEnum
-from .path import cache_dir as _cache_dir
-from .path import config_dir as _config_dir
-from .path import data_dir as _data_dir
+from .constants import PlatformEnum, SendComponent
+from .path import cache_dir, config_dir, data_dir
 from .utils.bilibili.video import BiliAudioQuality, BiliVideoCodecs, BiliVideoQuality
 
 
@@ -69,10 +67,6 @@ class Config(BaseModel):
     """是否使用 base64 编码发送图片，音频，视频"""
     plite_max_size: int = 90
     """资源最大大小，默认 90 单位 MB"""
-    plite_append_url: bool = False
-    """是否在解析结果中添加原始URL"""
-    plite_embed_url: bool = False
-    """是否在解析结果中添加嵌入式播放链接"""
     plite_append_qrcode: bool = False
     """是否在解析结果中添加原始URL二维码"""
     plite_disabled_platforms: list[PlatformEnum] = []
@@ -92,12 +86,19 @@ class Config(BaseModel):
     """B站视频清晰度"""
     plite_bili_audio_quality: BiliAudioQuality = BiliAudioQuality._192K
     """B站音频流音质上限"""
-    plite_need_forward_contents: bool = True
-    """是否需要合并转发内容(大于四项时始终转发)"""
-    plite_summary_in_forward: bool = False
-    """是否将总结卡片放入内容合并转发"""
-    plite_video_in_forward: bool = False
-    """是否将视频放入内容合并转发"""
+    plite_send_components: list[SendComponent] = [
+        SendComponent.CARD,
+        SendComponent.CONTENT,
+        SendComponent.COVER,
+        SendComponent.VIDEO,
+        SendComponent.AUDIO,
+    ]
+    """发送哪些内容块；懒下载时始终发送 card"""
+    plite_forward_components: list[SendComponent] = [
+        SendComponent.CONTENT,
+        SendComponent.COVER,
+    ]
+    """放入合并转发的内容块；关闭懒下载时可将 card 放在转发首节点"""
     plite_lazy_download: bool = False
     """是否开启懒下载模式，仅在用户请求时才下载视频"""
     plite_lazy_download_tip: bool = False
@@ -120,10 +121,12 @@ class Config(BaseModel):
     """渲染主题 ID，主题目录可放在插件数据目录的 themes 下"""
     plite_theme_dirs: list[str] = []
     """额外的主题目录，可填写主题目录或包含多个主题的目录"""
-    plite_bili_cdn_region: str = "zh"
-    """哔哩哔哩 CDN 地区；支持 zh、en、ja、proxy 线路"""
+    plite_bili_cdn_region: Literal["zh", "en", "ja", "proxy", "default"] = "default"
+    """哔哩哔哩 CDN 地区；支持 zh、en、ja、proxy 线路， default 即不修改地区"""
     plite_bili_cdn_domain: str | None = None
     """自定义哔哩哔哩 CDN 域名，优先于地区配置"""
+    plite_emoji_style: Literal["system", "twitter", "google"] = "system"
+    """emoji 样式，system 优先系统字体并以 Twemoji 兜底，twitter/google 固定使用下载字体"""
     plite_render_format: Literal["jpeg", "webp"] = "webp"
     """渲染图片格式，jpeg会丢失透明度但可能兼容性更好"""
     plite_media_speedup_rules: list[str] = []
@@ -131,9 +134,20 @@ class Config(BaseModel):
     plite_media_transcode_concurrency: int = 1
     """媒体倍速并发操作数"""
     plite_bsb_api_base: str | None = None
-    """哔哩哔哩空降服务地址, wiki: https://github.com/hanydd/BilibiliSponsorBlock/wiki/API"""
+    """哔哩哔哩空降服务地址, wiki: https://deepwiki.com/hanydd/BilibiliSponsorBlock / https://wiki.sponsor.ajay.app/w/API_Docs"""
     plite_bsb_categories: list[str] = []
     """参与裁切的片段分类，配置了服务地址时必填"""
+    plite_stats_max_days: int = 365
+    """解析统计命令可查询的最大天数"""
+    plite_stats_top_targets: int = 10
+    """全局解析统计展示的会话排行数量"""
+
+    @field_validator("plite_stats_max_days", "plite_stats_top_targets")
+    @classmethod
+    def validate_stats_limits(cls, value: int) -> int:
+        if value < 1:
+            raise ValueError("解析统计的天数和排行数量必须大于 0")
+        return value
 
     @field_validator("plite_download_command")
     @classmethod
@@ -159,6 +173,13 @@ class Config(BaseModel):
         parse_media_speedup_rules(value)
         return [item.strip() for item in value if item.strip()]
 
+    @field_validator("plite_send_components")
+    @classmethod
+    def validate_send_components(
+        cls, value: list[SendComponent]
+    ) -> list[SendComponent]:
+        return list(dict.fromkeys(value))
+
     @model_validator(mode="after")
     def validate_lazy_download(self) -> "Config":
         if self.plite_lazy_download and not self.plite_download_command:
@@ -173,17 +194,17 @@ class Config(BaseModel):
     @property
     def cache_dir(self) -> Path:
         """插件缓存目录"""
-        return _cache_dir
+        return cache_dir
 
     @property
     def config_dir(self) -> Path:
         """插件配置目录"""
-        return _config_dir
+        return config_dir
 
     @property
     def data_dir(self) -> Path:
         """插件数据目录"""
-        return _data_dir
+        return data_dir
 
     @property
     def max_size(self) -> int:
@@ -255,34 +276,28 @@ class Config(BaseModel):
         return self.plite_use_base64
 
     @property
-    def append_url(self) -> bool:
-        """是否在解析结果中添加原始URL"""
-        return self.plite_append_url
-
-    @property
-    def embed_url(self) -> bool:
-        """是否在解析结果中添加嵌入式播放链接"""
-        return self.plite_embed_url
-
-    @property
     def append_qrcode(self) -> bool:
         """是否在解析结果中添加原始URL二维码"""
         return self.plite_append_qrcode
 
     @property
-    def need_forward_contents(self) -> bool:
-        """是否需要合并转发"""
-        return self.plite_need_forward_contents
+    def send_components(self) -> list[SendComponent]:
+        """发送哪些内容块"""
+        return self.plite_send_components
 
     @property
-    def summary_in_forward(self) -> bool:
-        """是否将总结卡片放入内容合并转发"""
-        return self.plite_summary_in_forward
+    def forward_components(self) -> set[SendComponent]:
+        """放入合并转发的内容块"""
+        return set(self.plite_forward_components)
 
     @property
-    def video_in_forward(self) -> bool:
-        """是否将视频放入内容合并转发"""
-        return self.plite_video_in_forward
+    def card_delivery(self) -> Literal["off", "direct", "forward"]:
+        """总结卡片的发送方式；懒下载始终先单独发卡片"""
+        if self.lazy_download:
+            return "direct"
+        if SendComponent.CARD not in self.send_components:
+            return "off"
+        return "forward" if SendComponent.CARD in self.forward_components else "direct"
 
     @property
     def download_command(self) -> list[str]:
@@ -343,7 +358,7 @@ class Config(BaseModel):
         return self.plite_theme_dirs
 
     @property
-    def bili_cdn_region(self) -> str:
+    def bili_cdn_region(self) -> Literal["zh", "en", "ja", "proxy", "default"]:
         """哔哩哔哩 CDN 地区"""
         return self.plite_bili_cdn_region
 
@@ -351,6 +366,10 @@ class Config(BaseModel):
     def bili_cdn_domain(self) -> str | None:
         """自定义哔哩哔哩 CDN 域名"""
         return self.plite_bili_cdn_domain
+
+    @property
+    def emoji_style(self) -> Literal["system", "twitter", "google"]:
+        return self.plite_emoji_style
 
     @property
     def render_format(self) -> Literal["jpeg", "webp"]:
@@ -376,6 +395,16 @@ class Config(BaseModel):
     def bsb_categories(self) -> list[str]:
         """参与裁切的片段分类"""
         return self.plite_bsb_categories
+
+    @property
+    def stats_max_days(self) -> int:
+        """解析统计命令可查询的最大天数"""
+        return self.plite_stats_max_days
+
+    @property
+    def stats_top_targets(self) -> int:
+        """全局解析统计展示的会话排行数量"""
+        return self.plite_stats_top_targets
 
 
 # 初始化配置实例

@@ -6,12 +6,12 @@ from enum import StrEnum
 from importlib import import_module
 from typing import Literal, Self, overload
 
-from .config import pconfig
 from .constants import MatchWithParams
 from .data import ParseResult
 from .exception import ParseException
 from .parsers.base import BaseParser
 from .render import ThemeData, render_theme_data, resolve_parse_result
+from .stats import STATS
 from .utils.common import LimitedSizeDict
 from .utils.log import logger
 from .utils.scheduler import scheduler
@@ -54,19 +54,26 @@ def _ensure_runtime_started() -> None:
     from .utils.cache import CacheManager
 
     async def _warmup() -> None:
-        await CacheManager.warmup_all()
-        await warmup_themes()
+        try:
+            await CacheManager.warmup_all()
+            await warmup_themes()
+        except Exception:
+            logger.exception("预热缓存/主题/字体失败")
 
     asyncio.get_running_loop().create_task(_warmup())
 
 
 async def shutdown_runtime() -> None:
     from .download import DOWNLOADER
+    from .render.fonts import shutdown_emoji_fonts
+    from .stats import close_stats
 
     global _runtime_started
     _runtime_started = False
     await scheduler.shutdown()
+    await shutdown_emoji_fonts()
     await DOWNLOADER.aclose()
+    await close_stats()
     clear_result_cache()
 
 
@@ -83,10 +90,6 @@ class MatchResult:
     keyword: str
     searched: MatchWithParams
     parser_type: type[BaseParser]
-
-    @property
-    def url(self) -> str:
-        return self.searched.url
 
     @property
     def params(self) -> dict[str, str]:
@@ -112,17 +115,12 @@ class Parser:
     def __init__(self, parser_types: Sequence[type[BaseParser]] | None = None):
         self._parser_types = tuple(parser_types) if parser_types is not None else None
         self._instances: dict[type[BaseParser], BaseParser] = {}
+        self._started: set[type[BaseParser]] = set()
 
     def _types(self) -> tuple[type[BaseParser], ...]:
         if self._parser_types is None:
             parsers = import_module(".parsers", __package__)
-            parsers.load_all()
-            disabled = set(pconfig.disabled_platforms)
-            self._parser_types = tuple(
-                parser_type
-                for parser_type in BaseParser.get_all_subclass()
-                if parser_type.platform.name not in disabled
-            )
+            self._parser_types = parsers.load_all()
         return self._parser_types
 
     def match(self, text: str) -> MatchResult:
@@ -144,10 +142,19 @@ class Parser:
                 return MatchResult(text, rule.keyword, searched, parser_type)
         raise ParseException("文本中没有可解析的内容")
 
-    def _instance(self, parser_type: type[BaseParser]) -> BaseParser:
-        if parser_type not in self._instances:
-            self._instances[parser_type] = parser_type()
-        return self._instances[parser_type]
+    async def _instance(self, parser_type: type[BaseParser]) -> BaseParser:
+        parser = self._instances.get(parser_type)
+        if parser is None:
+            parser = parser_type()
+            self._instances[parser_type] = parser
+        # 首次使用某解析器时执行一次其启动钩子，状态随实例保留
+        if parser_type not in self._started:
+            self._started.add(parser_type)
+            try:
+                await parser.on_startup()
+            except Exception:
+                logger.exception("解析器 %s 启动钩子执行失败", parser_type.__name__)
+        return parser
 
     @overload
     async def parse(
@@ -158,6 +165,7 @@ class Parser:
         color_scheme: str | None = None,
         theme_id: str | None = None,
         image_format: Literal["jpeg", "webp"] | None = None,
+        target: str = "",
     ) -> MatchResult: ...
 
     @overload
@@ -169,6 +177,7 @@ class Parser:
         color_scheme: str | None = None,
         theme_id: str | None = None,
         image_format: Literal["jpeg", "webp"] | None = None,
+        target: str = "",
     ) -> ParseResult: ...
 
     @overload
@@ -180,6 +189,7 @@ class Parser:
         color_scheme: str | None = None,
         theme_id: str | None = None,
         image_format: Literal["jpeg", "webp"] | None = None,
+        target: str = "",
     ) -> ThemeData: ...
 
     @overload
@@ -191,6 +201,7 @@ class Parser:
         color_scheme: str | None = None,
         theme_id: str | None = None,
         image_format: Literal["jpeg", "webp"] | None = None,
+        target: str = "",
     ) -> RenderResult: ...
 
     @overload
@@ -202,6 +213,7 @@ class Parser:
         color_scheme: str | None = None,
         theme_id: str | None = None,
         image_format: Literal["jpeg", "webp"] | None = None,
+        target: str = "",
     ) -> MatchResult | ParseResult | ThemeData | RenderResult: ...
 
     async def parse(
@@ -212,7 +224,12 @@ class Parser:
         color_scheme: str | None = None,
         theme_id: str | None = None,
         image_format: Literal["jpeg", "webp"] | None = None,
+        target: str = "",
     ) -> MatchResult | ParseResult | ThemeData | RenderResult:
+        """解析到 ``until`` 指定的步骤
+
+        :param target: 解析统计中的会话标记，用于按会话查询和排行；为空时只计入总数与平台统计
+        """
         _ensure_runtime_started()
         step = ParseStep(until)
         if isinstance(source, ParseResult):
@@ -223,13 +240,19 @@ class Parser:
             matched = self.match(source) if isinstance(source, str) else source
             if step is ParseStep.MATCH:
                 return matched
+            platform = str(matched.parser_type.platform.name)
             result = _RESULT_CACHE.get(matched.cache_key)
             if result is None:
-                parser = self._instance(matched.parser_type)
-                result = await parser.parse(matched.keyword, matched.searched)
+                try:
+                    parser = await self._instance(matched.parser_type)
+                    result = await parser.parse(matched.keyword, matched.searched)
+                except Exception:
+                    await STATS.record(platform, target, success=False)
+                    raise
                 _RESULT_CACHE[matched.cache_key] = result
             else:
                 logger.debug("命中解析结果缓存: %s", matched.cache_key)
+            await STATS.record(platform, target, success=True)
         if step is ParseStep.PARSE:
             return result
         resolved = await resolve_parse_result(
@@ -337,3 +360,4 @@ async def parse(
             theme_id=theme_id,
             image_format=image_format,
         )
+

@@ -1,7 +1,8 @@
-from typing import ClassVar
+from typing import Any, ClassVar, Literal
 
-from msgspec import convert
+from httpx import HTTPError
 
+from ...exception import TipException
 from ...utils.format import format_num
 from ...utils.log import logger
 from ..base import (
@@ -14,59 +15,76 @@ from ..base import (
     handle,
     pconfig,
 )
-from .encrypt import build_url
 from .model import BaseResult
-from .sm import sm_payload
+from .sign import build_url
 
 
+class CaptchaException(TipException):
+    """触发 IP 风控（show_captcha）"""
+
+
+# NOTE: 如果不要评论和完整统计信息，只需要正文/视频，可以使用无风控的 web/view
 class HeyBoxParser(BaseParser):
     platform: ClassVar[Platform] = Platform(
         name=PlatformEnum.HEYBOX, display_name="小黑盒"
     )
-    device_id: str = ""
 
     def __init__(self):
         super().__init__()
         self.headers.update(
             {
-                "Referer": "https://www.xiaoheihe.cn/",
-                "Host": "api.xiaoheihe.cn",
-                "Origin": "https://www.xiaoheihe.cn",
-                "Accept": "application/json, text/plain, */*",
+                "Referer": "https://api.maxjia.com/",
+                "Accept": "application/json",
+                "User-Agent": "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko) Chrome/41.0.2272.118 Safari/537.36 ApiMaxJia/1.0",
             }
         )
 
-    async def ensure_token(self):
-        if self.device_id:
-            return
-        res = (
-            await self.httpx.post(
-                "https://fp-it.portal101.cn/deviceprofile/v4", json=sm_payload()
-            )
-        ).json()
-        if res["code"] != 1100:
-            raise ParseException(f"小黑盒token获取失败, 请联系开发者: {res}")
-        self.device_id = "B" + res["detail"]["deviceId"]
-        logger.success(f"成功获取到小黑盒tokenid: {self.device_id}")
+    async def _request(
+        self, link_id: str, kind: Literal["tree", "web", "video"] = "tree"
+    ) -> dict[str, Any]:
+        response = await self.httpx.get(build_url(link_id, kind), headers=self.headers)
+        response.raise_for_status()
+        res = response.json()
+        status = res.get("status")
+        if status == "show_captcha":
+            # ip 风控，登陆后缓解
+            raise CaptchaException("请求过于频繁，请稍后再试")
+        if status == "failed":
+            # 如 "该内容已被删除"、"作者已设置为私密内容，不可查看"
+            result = res.get("result") or {}
+            reason = res.get("msg") or result.get("failed_msg")
+            raise TipException(reason or "该帖子无法查看")
+        if status != "ok":
+            raise ParseException(f"小黑盒解析失败: {res.get('msg') or res}")
+        return res if kind == "video" else res["result"]
 
     @handle("api.xiaoheihe.cn/v3/bbs/app/api/web/share", params={"link_id": {}})
     @handle("xiaoheihe.cn/bbs/post_share", params={"link_id": {}})
     @handle("xiaoheihe.cn/app/bbs", r"link\/(?P<link_id>[A-Za-z0-9]+)")
     async def _parse(self, searched: MatchWithParams):
         link_id = searched["link_id"]
-        await self.ensure_token()
-        response = await self.httpx.get(
-            build_url(link_id),
-            headers=self.headers,
-            cookies={"x_xhh_tokenid": self.device_id},
-        )
-        response.raise_for_status()
-        res = response.json()
+        try:
+            data = BaseResult.from_app(await self._request(link_id))
+        except CaptchaException:
+            # tree/v2 被风控时退回 web/view，至少保证正文
+            logger.warning("小黑盒 tree/v2 触发风控，回退到 web/view")
+            data = BaseResult.from_web_view(await self._request(link_id, "web"))
 
-        if res.get("status") != "ok":
-            raise ParseException(f"小黑盒解析失败: {res}")
+        if not data.link.text:
+            # 文章在 tree/v2 接口中没有正文，需从 web/view 补全
+            try:
+                web = BaseResult.from_web_view(await self._request(link_id, "web"))
+            except (ParseException, HTTPError, ValueError, KeyError) as exc:
+                logger.warning(f"小黑盒文章正文获取失败: {exc}")
+            else:
+                data.link.text = web.link.text
 
-        data = convert(res["result"], BaseResult)
+        if data.link.has_video and not data.link.video_url:
+            video = await self._request(str(data.link.linkid or link_id), "video")
+            data.link.video_url = video["video_url"]
+            data.link.video_thumb = video.get("video_thumb")
+            data.link.duration = video.get("duration", 0)
+
         comments = self._build_comments(data)
 
         return self.result(

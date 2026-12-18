@@ -1,7 +1,9 @@
 from dataclasses import dataclass
 from enum import IntEnum, StrEnum
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
+
+from google.protobuf.json_format import ParseDict
 
 from .a2v import av2bv, bv2av
 from .bilibili.app.playurl.v1 import playurl_pb2
@@ -15,7 +17,7 @@ from .cdn import (
 from .client import GRPC_CLIENT, HTTP_CLIENT
 from .credential import Credential
 from .exceptions import BiliHelperException
-from .sign import encWbi, getWbiKeys
+from .sign import enc_app_sign, encWbi, getWbiKeys
 
 
 class BiliVideoQuality(IntEnum):
@@ -33,6 +35,7 @@ class BiliVideoQuality(IntEnum):
     :cvar _1080P_PLUS: 高清 1080P 高码率
     :cvar _1080P_60: 高清 1080P 60 帧码率
     :cvar _4K: 超清 4K
+    :cvar SDR: SDR 增强
     :cvar HDR: 真彩 HDR
     :cvar DOLBY: 杜比视界
     :cvar _8K: 超高清 8K
@@ -49,6 +52,7 @@ class BiliVideoQuality(IntEnum):
     _1080P_PLUS = 112
     _1080P_60 = 116
     _4K = 120
+    SDR = 122
     HDR = 125
     DOLBY = 126
     _8K = 127
@@ -107,6 +111,101 @@ class BiliAudioQuality(IntEnum):
         return tuple(type(self)).index(self)
 
 
+def _parse_legacy_stat(data: dict[str, Any]) -> dict[str, Any]:
+    return {
+        **data,
+        "view": data.get("vv") or data.get("view", 0),
+        "fav": data.get("favorite", data.get("fav", 0)),
+    }
+
+
+def _parse_legacy_info(data: dict[str, Any]) -> view_pb2.ViewReply:
+    """将旧版详情映射为 ViewReply"""
+    owner_ext = data.get("owner_ext") or {}
+    vip = owner_ext.get("vip") or {}
+    return ParseDict(
+        {
+            "bvid": data.get("bvid", ""),
+            "short_link": data.get("short_link", ""),
+            "season": data.get("season"),
+            "req_user": data.get("req_user"),
+            "arc": {
+                "aid": data["aid"],
+                "videos": data.get("videos", 0),
+                "type_id": data.get("tid", 0),
+                "type_name": data.get("tname", ""),
+                "copyright": data.get("copyright", 0),
+                "pic": data.get("pic", ""),
+                "title": data.get("title", ""),
+                "pubdate": data.get("pubdate", 0),
+                "ctime": data.get("ctime", 0),
+                "desc": data.get("desc", ""),
+                "state": data.get("state", 0),
+                "access": data.get("access", 0),
+                "attribute": data.get("attribute", 0),
+                "tags": data.get("tags", []),
+                "duration": data.get("duration", 0),
+                "mission_id": data.get("mission_id", 0),
+                "order_id": data.get("order_id", 0),
+                "redirect_url": data.get("redirect_url", ""),
+                "forward": data.get("forward", 0),
+                "rights": data.get("rights"),
+                "author": data.get("owner"),
+                "stat": _parse_legacy_stat(data["stat"]),
+                "report_result": data.get("report_result", ""),
+                "dynamic": data.get("dynamic", ""),
+                "first_cid": data.get("cid", 0),
+                "dimension": data.get("dimension"),
+                "staff_info": data.get("staff_info", data.get("staff", [])),
+                "season_id": data.get("season_id", 0),
+                "attribute_v2": data.get("attribute_v2", 0),
+                "season_theme": data.get("season_theme"),
+                "short_link_v2": data.get("short_link_v2", ""),
+                "up_from_v2": data.get("up_from_v2", 0),
+                "first_frame": data.get("first_frame", ""),
+            },
+            "pages": [
+                {
+                    "page": {
+                        "cid": page["cid"],
+                        "page": page["page"],
+                        "from": page.get("from", ""),
+                        "part": page.get("part", ""),
+                        "duration": page.get("duration", 0),
+                        "vid": page.get("vid", ""),
+                        "desc": page.get("desc", ""),
+                        "webLink": page.get("weblink", ""),
+                        "dimension": page.get("dimension"),
+                        "first_frame": page.get("first_frame", ""),
+                    },
+                    "audio": page.get("audio"),
+                    "download_title": page.get("download_title", ""),
+                    "download_subtitle": page.get("download_subtitle", ""),
+                }
+                for page in data.get("pages") or []
+            ],
+            "owner_ext": {
+                **owner_ext,
+                "vip": {
+                    **vip,
+                    "type": vip.get("vipType", vip.get("type", 0)),
+                    "due_date": vip.get("vipDueDate", vip.get("due_date", 0)),
+                },
+            },
+            "tag": [
+                {
+                    **tag,
+                    "id": tag.get("tag_id", tag.get("id", 0)),
+                    "name": tag.get("tag_name", tag.get("name", "")),
+                }
+                for tag in data.get("tag") or []
+            ],
+        },
+        view_pb2.ViewReply(),
+        ignore_unknown_fields=True,
+    )
+
+
 class Video:
     """
     视频类，各种对视频的操作均在里面
@@ -152,7 +251,65 @@ class Video:
                 access_token=self.credential.access_token if self.credential else "",
                 dedeuserid=self.credential.dedeuserid if self.credential else "",
             )
+        if not self.info.pages and self.info.HasField("activity_season"):
+            activity = self.info.activity_season
+            self.info.arc.CopyFrom(activity.arc)
+            self.info.pages.extend(activity.pages)
+            self.info.owner_ext.CopyFrom(activity.owner_ext)
+            self.info.req_user.CopyFrom(activity.req_user)
+            self.info.elec_rank.CopyFrom(activity.elec_rank)
+            self.info.history.CopyFrom(activity.history)
+            self.info.bvid = activity.bvid
+            self.info.honor.CopyFrom(activity.honor)
+            self.info.ClearField("staff")
+            self.info.staff.extend(activity.staff)
+            self.info.ugc_season.CopyFrom(activity.ugc_season)
+            self.info.tab.CopyFrom(activity.tab)
+            self.info.rank.CopyFrom(activity.rank)
+            self.info.short_link = activity.short_link
+            self.info.label.CopyFrom(activity.label)
+            self.info.dislike.CopyFrom(activity.dislike)
+            self.info.player_icon.CopyFrom(activity.player_icon)
+            self.info.share_subtitle = activity.share_subtitle
+            self.info.cm_config.CopyFrom(activity.cm_config)
+            self.info.tf_panel_customized.CopyFrom(activity.tf_panel_customized)
+            self.info.argue_msg = activity.argue_msg
+            self.info.ecode = activity.ecode
+            self.info.custom_config.CopyFrom(activity.custom_config)
+            self.info.badge_url = activity.badge_url
+            self.info.ClearField("desc_v2")
+            self.info.desc_v2.extend(activity.desc_v2)
+            self.info.config.CopyFrom(activity.config)
+            self.info.online.CopyFrom(activity.online)
+            self.info.arc_extra.CopyFrom(activity.arc_extra)
+            self.info.reply_preface.CopyFrom(activity.reply_preface)
+
+        if not self.info.arc.stat.view and self.credential:
+            legacy = await self.get_info_legacy()
+            self.info.arc.stat.CopyFrom(legacy.arc.stat)
+
         return self.info
+
+    async def get_info_legacy(self) -> view_pb2.ViewReply:
+        """获取旧版视频详情"""
+        response = await HTTP_CLIENT.get(
+            url="https://app.bilibili.com/x/v2/view",
+            params=enc_app_sign(
+                {
+                    "aid": self.aid,
+                    "access_key": self.credential.access_token
+                    if self.credential
+                    else "",
+                }
+            ),
+        )
+        response.raise_for_status()
+        result = response.json()
+        if result["code"] == -403:
+            raise BiliHelperException("该视频需要登录查看")
+        if result["code"] != 0:
+            raise BiliHelperException(result)
+        return _parse_legacy_info(result["data"])
 
     async def get_up_mid(self) -> int:
         """
@@ -358,7 +515,7 @@ def sanitize_stream_urls(
     video: VideoStreamDownloadURL | FLVStreamDownloadURL | MP4StreamDownloadURL | None,
     audio: AudioStreamDownloadURL | None,
     *,
-    cdn_region: str = "zh",
+    cdn_region: Literal["zh", "en", "ja", "proxy", "default"] = "default",
     cdn_domain: str | None = None,
 ) -> tuple[
     VideoStreamDownloadURL | FLVStreamDownloadURL | MP4StreamDownloadURL | None,
@@ -370,21 +527,20 @@ def sanitize_stream_urls(
     逻辑：
 
     1. 过滤 PCDN 链接，优先使用 B 站返回的非 PCDN 地址；
-    2. 将地区或自定义 CDN 放在首位；
+    2. 配置了地区或自定义 CDN 时，将对应地址放在首位；
     3. 保留 B 站返回的非 PCDN 原始地址作为故障切换线路
 
     :param video: 视频流 URL 信息
     :param audio: 音频流 URL 信息
-    :param cdn_region: CDN 地区；支持固定线路 zh、en、ja、proxy
+    :param cdn_region: CDN 地区；支持固定线路 zh、en、ja、proxy，default 即不修改
     :param cdn_domain: 自定义 CDN 域名，设置后优先于地区配置
     :return: (清洗后的 video, audio)
     """
-    replacement_domain = (
-        normalize_cdn_domain(cdn_domain) if cdn_domain and cdn_domain.strip() else None
-    ) or pick_cdn_domain(cdn_region)
-
-    def _replace_host(url: str, domain: str = replacement_domain) -> str:
-        return urlsplit(url)._replace(netloc=domain).geturl()
+    replacement_domain = None
+    if cdn_domain and cdn_domain.strip():
+        replacement_domain = normalize_cdn_domain(cdn_domain)
+    elif cdn_region != "default":
+        replacement_domain = pick_cdn_domain(cdn_region)
 
     for stream in (video, audio):
         if stream is None:
@@ -395,9 +551,13 @@ def sanitize_stream_urls(
             stream.url
         ]
         source_domain = get_szbdyd_source(stream.url) or replacement_domain
-        download_urls = list(
-            dict.fromkeys([_replace_host(clean_urls[0], source_domain), *clean_urls])
-        )
+        download_urls = clean_urls
+        if source_domain:
+            replaced_url = (
+                urlsplit(clean_urls[0])._replace(netloc=source_domain).geturl()
+            )
+            download_urls = [replaced_url, *clean_urls]
+        download_urls = list(dict.fromkeys(download_urls))
         stream.url = download_urls[0]
         stream.backup_url = download_urls[1:]
     return video, audio
@@ -465,7 +625,7 @@ class VideoDownloadURLDataDetecter:
         no_dolby_audio: bool = False,
         no_hdr: bool = False,
         no_hires: bool = False,
-        cdn_region: str = "zh",
+        cdn_region: Literal["zh", "en", "ja", "proxy", "default"] = "default",
         cdn_domain: str | None = None,
     ) -> tuple[
         VideoStreamDownloadURL | FLVStreamDownloadURL | MP4StreamDownloadURL | None,
